@@ -255,6 +255,13 @@ Useful log milestones:
   the agent should fall back to TTS.
 - `startup_failed` event - session/model/worker startup failed before the call
   could run normally.
+- `sip_call_answered` / `call_not_answered` events - outbound SIP participants
+  join the room while the phone is still ringing, so the worker holds the
+  opening (and mutes caller audio to the model) until `sip.callStatus` is
+  `active`. `wait_ms` is the ring time.
+- `opening_audio_unavailable`, `opening_playout_failed`, `opening_interrupted`
+  events - the opening greeting could not be voiced, played nothing, or was
+  talked over before any audio. A silent call should show one of these.
 
 ## Testing Checklist
 

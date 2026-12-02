@@ -116,6 +116,25 @@ OPENING_RETRY_GRACE_SECONDS = float(
     os.getenv("LIVEKIT_OPENING_RETRY_GRACE_SECONDS", "3.0")
 )
 OPENING_MAX_ATTEMPTS = max(1, int(os.getenv("LIVEKIT_OPENING_MAX_ATTEMPTS", "2")))
+# Upper bounds on how long a connected caller can sit in silence while the
+# opening audio is prepared. The cached Live opening keeps generating in the
+# background past OPENING_AUDIO_WAIT_SECONDS so later calls can use it.
+OPENING_AUDIO_WAIT_SECONDS = float(
+    os.getenv("LIVEKIT_OPENING_AUDIO_WAIT_SECONDS", "6.0")
+)
+OPENING_TTS_TIMEOUT_SECONDS = float(
+    os.getenv("LIVEKIT_OPENING_TTS_TIMEOUT_SECONDS", "10.0")
+)
+# Outbound SIP participants join the room while the phone is still ringing
+# (CreateSIPParticipant uses wait_until_answered=False). The opening has to wait
+# for the answer, otherwise it plays to nobody and the callee picks up to
+# silence. Inbound participants join already answered.
+SIP_ANSWER_TIMEOUT_SECONDS = float(
+    os.getenv("LIVEKIT_SIP_ANSWER_TIMEOUT_SECONDS", "90")
+)
+SIP_CALL_STATUS_ATTRIBUTE = "sip.callStatus"
+SIP_CALL_STATUS_ACTIVE = "active"
+SIP_CALL_STATUS_HANGUP = "hangup"
 # Cap per-run session error events so a flapping model cannot flood run logs.
 MAX_SESSION_ERROR_EVENTS = 20
 _GEMINI_TTS_CACHE: dict[tuple[str, str, str, str], bytes] = {}
@@ -347,6 +366,12 @@ async def _gemini_tts_audio_frames(
         language=language,
         text=text,
     )
+    async for frame in _pcm_audio_frames(audio):
+        yield frame
+
+
+async def _pcm_audio_frames(audio: bytes):
+    """Yield Gemini TTS PCM (24kHz mono s16le) as LiveKit audio frames."""
     bytes_per_sample = 2 * GEMINI_TTS_CHANNELS
     frame_size = int(
         GEMINI_TTS_SAMPLE_RATE * (GEMINI_TTS_FRAME_MS / 1000) * bytes_per_sample
@@ -403,7 +428,12 @@ def _write_pcm_wav(
     trailing_silence_ms: int = 0,
 ) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = path.with_suffix(".tmp.wav")
+    # Unique per writer: several job processes can generate the same opening
+    # at once, and a shared temp name lets their writes interleave into a
+    # corrupt WAV that would then be cached for every later call.
+    tmp_path = path.with_name(
+        f"{path.stem}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp.wav"
+    )
     padded_pcm = (
         _silence_pcm(leading_silence_ms, sample_rate=sample_rate)
         + pcm
@@ -448,13 +478,19 @@ async def _generate_live_opening_audio(
 
     async def _run() -> None:
         async with client.aio.live.connect(model=model, config=config) as session:
-            await session.send_client_content(
-                turns=genai_types.Content(
-                    role="user",
-                    parts=[genai_types.Part(text=f'"{text}"')],
-                ),
-                turn_complete=True,
-            )
+            if _supports_live_client_content_turns(model):
+                await session.send_client_content(
+                    turns=genai_types.Content(
+                        role="user",
+                        parts=[genai_types.Part(text=f'"{text}"')],
+                    ),
+                    turn_complete=True,
+                )
+            else:
+                # Gemini 3.1 Live only accepts client content as initial
+                # history; new user turns must be sent as realtime input (the
+                # LiveKit Google plugin treats these models the same way).
+                await session.send_realtime_input(text=f'"{text}"')
             async for message in session.receive():
                 server_content = getattr(message, "server_content", None)
                 if server_content is None:
@@ -482,6 +518,21 @@ async def _generate_live_opening_audio(
         trailing_silence_ms=trailing_silence_ms,
     )
     return output_path
+
+
+def _supports_live_client_content_turns(model: str | None) -> bool:
+    """False for Live models that reject new turns sent as client content."""
+    return _supports_realtime_generate_reply(
+        ServiceProviders.GOOGLE_REALTIME.value, model
+    )
+
+
+def _is_playable_opening_wav(path: Path) -> bool:
+    try:
+        with wave.open(str(path), "rb") as wav:
+            return wav.getsampwidth() == 2 and wav.getnframes() > 0
+    except (wave.Error, EOFError, OSError):
+        return False
 
 
 async def _wav_audio_frames(path: Path):
@@ -525,7 +576,12 @@ async def _live_opening_audio_path(
         language=language,
     )
     if path.exists():
-        return path
+        if _is_playable_opening_wav(path):
+            return path
+        logger.warning(
+            f"[LiveKit] discarding unreadable cached opening audio {path.name!r}"
+        )
+        path.unlink(missing_ok=True)
 
     task = _OPENING_AUDIO_INFLIGHT.get(path)
     if task is None or task.done():
@@ -635,6 +691,20 @@ def _speech_produced_nothing(speech: Any) -> bool:
     if chat_items is None:
         return False
     return not getattr(speech, "interrupted", False) and not chat_items
+
+
+def _speech_interrupted_before_audio(speech: Any) -> bool:
+    """True for an interrupted speech handle that left no chat items.
+
+    LiveKit only adds a chat item for an interrupted ``say`` when some of it
+    was played, so an empty handle means the caller heard nothing.
+    """
+    if speech is None:
+        return False
+    chat_items = getattr(speech, "chat_items", None)
+    if chat_items is None:
+        return False
+    return bool(getattr(speech, "interrupted", False)) and not chat_items
 
 
 _RUN_LOGS_LOCKS: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock]" = weakref.WeakKeyDictionary()
@@ -849,6 +919,9 @@ class LiveKitWorkflowAgent(Agent):
         self._recording_stop_lock = asyncio.Lock()
         self._runtime_event_tasks: set[asyncio.Task] = set()
         self._session_error_events = 0
+        # Times the agent started speaking; lets the opening check tell whether
+        # anything was said after an opening the caller never heard.
+        self._agent_speech_starts = 0
         start_node = workflow.nodes[workflow.start_node_id]
         self._start_opening_text = self._opening_text_for_start_node(start_node)
         initial_session_node = self._initial_session_node(start_node)
@@ -1195,53 +1268,119 @@ class LiveKitWorkflowAgent(Agent):
                 )
         return self._say_text(text, allow_interruptions=allow_interruptions)
 
-    async def _speak_opening(self, text: str, *, allow_interruptions: bool = True):
-        if self._uses_realtime and self._realtime_opening_uses_tts:
-            try:
-                opening_audio_path = await _live_opening_audio_path(
-                    api_key=self._tts_api_key,
-                    model=self._opening_model,
-                    voice=self._tts_voice,
-                    language=self._tts_language,
-                    text=text,
-                )
-            except Exception as exc:
-                opening_audio_path = None
-                error_text = _safe_error_text(exc)
-                logger.warning(
-                    "[LiveKit] live opening audio cache failed; "
-                    f"falling back to Gemini TTS: {error_text}"
-                )
-                await _append_livekit_run_event(
-                    self._workflow_run_id,
-                    {
-                        "type": "opening_audio_cache_failed",
-                        "level": "warning",
-                        "message": error_text,
-                        "fallback": "gemini_tts",
-                        "model": self._opening_model,
-                        "voice": self._tts_voice,
-                        "language": self._tts_language,
-                    },
-                )
+    async def _speak_opening(
+        self,
+        text: str,
+        *,
+        allow_interruptions: bool = True,
+        prefer_tts: bool = False,
+    ):
+        if not (self._uses_realtime and self._realtime_opening_uses_tts):
+            return await self._speak_text(text, allow_interruptions=allow_interruptions)
 
+        if not self._tts_api_key:
+            # Nothing to pre-generate with; let the session's own TTS speak it.
+            return self._say_text(text, allow_interruptions=allow_interruptions)
+
+        audio = await self._prepare_opening_audio(text, prefer_tts=prefer_tts)
+        if audio is not None:
+            return self._say_text(
+                text, allow_interruptions=allow_interruptions, audio=audio
+            )
+        if self._realtime_generate_reply_supported and not (
+            self._realtime_exact_speech_uses_tts
+        ):
+            # Last resort for models that can be prompted to speak.
+            return await self._speak_text(text, allow_interruptions=allow_interruptions)
+        return None
+
+    async def _prepare_opening_audio(self, text: str, *, prefer_tts: bool = False):
+        """Ready-to-play opening audio, or None when none could be produced.
+
+        Never prompts the realtime model: that request is what gets dropped
+        when Gemini is slow to start. Every source is time-bounded and fully
+        produced before playback, so a failure is caught here (and recorded on
+        the run) instead of silently inside ``session.say``.
+        """
+        if not prefer_tts:
+            opening_audio_path = await self._cached_opening_audio_path(text)
             if opening_audio_path:
                 logger.info(
                     "[LiveKit] using cached live opening audio "
                     f"run_id={self._workflow_run_id} path={opening_audio_path.name!r}"
                 )
-                return self._say_text(
-                    text,
-                    allow_interruptions=allow_interruptions,
-                    audio=_wav_audio_frames(opening_audio_path),
-                )
-            # Cache miss/failure: stream Gemini TTS rather than prompting the
-            # realtime model, which is the path that drops slow openings.
-            # (_speak_text already routes to TTS when exact speech uses TTS.)
-            if not self._realtime_exact_speech_uses_tts:
-                return self._say_text(text, allow_interruptions=allow_interruptions)
+                return _wav_audio_frames(opening_audio_path)
 
-        return await self._speak_text(text, allow_interruptions=allow_interruptions)
+        try:
+            pcm = await asyncio.wait_for(
+                asyncio.to_thread(
+                    _synthesize_gemini_tts_pcm,
+                    api_key=self._tts_api_key,
+                    voice=self._tts_voice,
+                    language=self._tts_language,
+                    text=text,
+                ),
+                timeout=OPENING_TTS_TIMEOUT_SECONDS,
+            )
+        except Exception as exc:
+            error_text = (
+                f"Gemini TTS did not return opening audio within "
+                f"{OPENING_TTS_TIMEOUT_SECONDS:g}s"
+                if isinstance(exc, (asyncio.TimeoutError, TimeoutError))
+                else _safe_error_text(exc)
+            )
+            logger.error(
+                "[LiveKit] no opening audio available "
+                f"run_id={self._workflow_run_id}: {error_text}"
+            )
+            self.record_runtime_event(
+                {
+                    "type": "opening_audio_unavailable",
+                    "level": "error",
+                    "message": f"Opening greeting could not be voiced: {error_text}",
+                    "voice": self._tts_voice,
+                    "language": self._tts_language,
+                }
+            )
+            return None
+        return _pcm_audio_frames(pcm)
+
+    async def _cached_opening_audio_path(self, text: str) -> Path | None:
+        try:
+            return await asyncio.wait_for(
+                _live_opening_audio_path(
+                    api_key=self._tts_api_key,
+                    model=self._opening_model,
+                    voice=self._tts_voice,
+                    language=self._tts_language,
+                    text=text,
+                ),
+                timeout=OPENING_AUDIO_WAIT_SECONDS,
+            )
+        except Exception as exc:
+            error_text = (
+                f"Cached opening audio was not ready within "
+                f"{OPENING_AUDIO_WAIT_SECONDS:g}s"
+                if isinstance(exc, (asyncio.TimeoutError, TimeoutError))
+                else _safe_error_text(exc)
+            )
+            logger.warning(
+                "[LiveKit] live opening audio cache failed; "
+                f"falling back to Gemini TTS: {error_text}"
+            )
+            await _append_livekit_run_event(
+                self._workflow_run_id,
+                {
+                    "type": "opening_audio_cache_failed",
+                    "level": "warning",
+                    "message": error_text,
+                    "fallback": "gemini_tts",
+                    "model": self._opening_model,
+                    "voice": self._tts_voice,
+                    "language": self._tts_language,
+                },
+            )
+            return None
 
     def _schedule_shutdown(self, reason: str, *, delay: float = 0.0) -> None:
         deadline = time.monotonic() + delay
@@ -1419,6 +1558,7 @@ class LiveKitWorkflowAgent(Agent):
             await record_task
             if speech:
                 await speech.wait_for_playout()
+            await self._ensure_fixed_opening_heard(opening, speech)
             await self._sync_spoken_opening_to_realtime()
             await self._auto_advance_after_opening(start_node)
         else:
@@ -1492,6 +1632,85 @@ class LiveKitWorkflowAgent(Agent):
             speech = self._request_generated_opening(start_node)
             if speech:
                 await speech.wait_for_playout()
+
+    async def _ensure_fixed_opening_heard(self, text: str, speech) -> None:
+        """Replay a fixed opening once when the caller heard none of it.
+
+        Two silent outcomes are handled: playback produced nothing (no audio
+        source, or the audio failed inside ``session.say``), and the opening
+        was interrupted before its first frame, for example by the caller's
+        "hello" on pickup, without the agent saying anything afterwards.
+        """
+        if speech is None:
+            outcome = "not_started"
+        elif _speech_produced_nothing(speech):
+            outcome = "no_audio"
+        elif _speech_interrupted_before_audio(speech):
+            outcome = "interrupted_before_audio"
+        else:
+            return
+
+        if outcome == "interrupted_before_audio":
+            speech_starts = self._agent_speech_starts
+            if not await self._opening_still_unheard(speech_starts):
+                self.record_runtime_event(
+                    {
+                        "type": "opening_interrupted",
+                        "level": "info",
+                        "message": (
+                            "Caller spoke over the opening before it was heard; "
+                            "the conversation continued."
+                        ),
+                    }
+                )
+                return
+
+        logger.warning(
+            "[LiveKit] opening greeting was not heard "
+            f"run_id={self._workflow_run_id} outcome={outcome}; replaying once"
+        )
+        self.record_runtime_event(
+            {
+                "type": "opening_playout_failed",
+                "level": "warning",
+                "message": f"Opening greeting was not heard ({outcome}); replaying.",
+                "outcome": outcome,
+            }
+        )
+        retry = await self._speak_opening(
+            text,
+            allow_interruptions=True,
+            # A failed playout may come from the cached audio itself.
+            prefer_tts=outcome != "interrupted_before_audio",
+        )
+        if retry:
+            await retry.wait_for_playout()
+        if retry is None or _speech_produced_nothing(retry):
+            self.record_runtime_event(
+                {
+                    "type": "opening_playout_failed",
+                    "level": "error",
+                    "message": (
+                        "Opening greeting could not be played; the caller heard "
+                        "silence until they spoke."
+                    ),
+                    "outcome": "retry_failed",
+                }
+            )
+
+    async def _opening_still_unheard(self, speech_starts_before: int) -> bool:
+        """Wait a grace period; True if nobody has spoken since the opening."""
+        deadline = time.monotonic() + OPENING_RETRY_GRACE_SECONDS
+        while True:
+            if self._agent_speech_starts > speech_starts_before:
+                return False
+            if getattr(self.session, "agent_state", None) in ("speaking", "thinking"):
+                return False
+            if time.monotonic() >= deadline:
+                break
+            await asyncio.sleep(0.25)
+        # The caller is mid-sentence: the model will answer them.
+        return getattr(self.session, "user_state", None) != "speaking"
 
     async def _sync_spoken_opening_to_realtime(self) -> None:
         """Tell a realtime model about an opening it did not generate itself.
@@ -1758,6 +1977,8 @@ def _register_feedback_handlers(
 
     @session.on("agent_state_changed")
     def _on_agent_state_changed(ev: agents.AgentStateChangedEvent) -> None:
+        if ev.new_state == "speaking":
+            agent._agent_speech_starts += 1
         if ev.new_state != "speaking" or agent._last_user_speech_end_at is None:
             return
         latency_ms = max(0.0, (ev.created_at - agent._last_user_speech_end_at) * 1000)
@@ -2207,6 +2428,147 @@ async def _record_livekit_startup_failure(
         logger.warning(f"[LiveKit] failed to persist startup failure: {persist_exc}")
 
 
+def _is_sip_participant(participant) -> bool:
+    return (
+        getattr(participant, "kind", None) == rtc.ParticipantKind.PARTICIPANT_KIND_SIP
+    )
+
+
+def _sip_call_status(participant) -> str | None:
+    attrs = getattr(participant, "attributes", None) or {}
+    status = attrs.get(SIP_CALL_STATUS_ATTRIBUTE)
+    return str(status) if status else None
+
+
+async def _wait_for_sip_answer(
+    room,
+    participant,
+    *,
+    timeout: float = SIP_ANSWER_TIMEOUT_SECONDS,
+) -> str:
+    """Wait until a SIP participant's call is answered.
+
+    Returns ``"not_sip"`` for non-SIP participants, ``"active"`` once the call
+    is answered (or when LiveKit reports no status), ``"hangup"`` if the call
+    ends or the participant leaves first, and ``"timeout"``.
+    """
+    if not _is_sip_participant(participant):
+        return "not_sip"
+
+    identity = getattr(participant, "identity", None)
+    loop = asyncio.get_running_loop()
+    result: asyncio.Future[str] = loop.create_future()
+
+    def _resolve_from_status(status: str | None) -> None:
+        if result.done():
+            return
+        if status in (None, SIP_CALL_STATUS_ACTIVE):
+            result.set_result("active")
+        elif status == SIP_CALL_STATUS_HANGUP:
+            result.set_result("hangup")
+
+    def _on_attributes_changed(_changed: dict, changed_participant) -> None:
+        if getattr(changed_participant, "identity", None) == identity:
+            _resolve_from_status(_sip_call_status(changed_participant))
+
+    def _on_disconnected(disconnected_participant) -> None:
+        if (
+            getattr(disconnected_participant, "identity", None) == identity
+            and not result.done()
+        ):
+            result.set_result("hangup")
+
+    room.on("participant_attributes_changed", _on_attributes_changed)
+    room.on("participant_disconnected", _on_disconnected)
+    try:
+        # Checked after subscribing so an answer in between is not missed.
+        _resolve_from_status(_sip_call_status(participant))
+        try:
+            return await asyncio.wait_for(result, timeout=timeout)
+        except asyncio.TimeoutError:
+            return "timeout"
+    finally:
+        room.off("participant_attributes_changed", _on_attributes_changed)
+        room.off("participant_disconnected", _on_disconnected)
+
+
+def _set_session_audio_input(session: AgentSession, enabled: bool) -> None:
+    try:
+        session.input.set_audio_enabled(enabled)
+    except Exception as exc:
+        logger.warning(f"[LiveKit] could not toggle session audio input: {exc}")
+
+
+async def _start_call_when_answered(
+    *,
+    room,
+    session: AgentSession,
+    agent: LiveKitWorkflowAgent,
+    participant,
+    timeout: float | None = None,
+) -> None:
+    """Start the opening only once the callee has actually picked up.
+
+    While an outbound call rings, caller audio is muted towards the model so
+    ringback tones and carrier announcements cannot trigger replies or
+    interrupt the opening. Opening audio keeps pre-generating meanwhile.
+    """
+    initial_status = _sip_call_status(participant)
+    if not _is_sip_participant(participant) or initial_status in (
+        None,
+        SIP_CALL_STATUS_ACTIVE,
+    ):
+        await agent.start_opening()
+        return
+
+    logger.info(
+        "[LiveKit] waiting for SIP call to be answered "
+        f"run_id={agent._workflow_run_id} status={initial_status!r}"
+    )
+    _set_session_audio_input(session, False)
+    started_at = time.monotonic()
+    outcome = await _wait_for_sip_answer(
+        room,
+        participant,
+        timeout=SIP_ANSWER_TIMEOUT_SECONDS if timeout is None else timeout,
+    )
+    wait_ms = round((time.monotonic() - started_at) * 1000)
+    logger.info(
+        "[LiveKit] SIP answer wait finished "
+        f"run_id={agent._workflow_run_id} outcome={outcome} wait_ms={wait_ms}"
+    )
+
+    if outcome == "hangup":
+        agent.record_runtime_event(
+            {
+                "type": "call_not_answered",
+                "level": "info",
+                "message": "Call ended before it was answered; opening skipped.",
+                "initial_status": initial_status,
+                "wait_ms": wait_ms,
+            }
+        )
+        agent._schedule_shutdown("call not answered")
+        return
+
+    _set_session_audio_input(session, True)
+    agent.record_runtime_event(
+        {
+            "type": "sip_call_answered",
+            "level": "info" if outcome == "active" else "warning",
+            "message": (
+                "Call answered; starting opening."
+                if outcome == "active"
+                else "No answer signal from LiveKit; starting opening anyway."
+            ),
+            "outcome": outcome,
+            "initial_status": initial_status,
+            "wait_ms": wait_ms,
+        }
+    )
+    await agent.start_opening()
+
+
 async def entrypoint(ctx: JobContext) -> None:
     metadata = _metadata_from_job(ctx)
     await ctx.connect()
@@ -2425,7 +2787,12 @@ async def entrypoint(ctx: JobContext) -> None:
         ctx.add_shutdown_callback(_shutdown)
 
         await session.start(agent=agent, room=ctx.room)
-        await agent.start_opening()
+        await _start_call_when_answered(
+            room=ctx.room,
+            session=session,
+            agent=agent,
+            participant=participant,
+        )
     except Exception as exc:
         await _record_livekit_startup_failure(
             workflow_run_id,

@@ -729,16 +729,16 @@ async def test_livekit_google_31_realtime_opening_uses_tts_fallback(monkeypatch)
     )
     spoken = {}
 
-    async def fake_speak_text(text, *, allow_interruptions=True):
+    async def fake_speak_opening(text, *, allow_interruptions=True, prefer_tts=False):
         spoken["text"] = text
         spoken["allow_interruptions"] = allow_interruptions
-        return None
+        return _FakeSpeechHandle(chat_items=[text])
 
     async def fake_record_node_transition(node, previous_node):
         spoken["node"] = node.id
         spoken["previous_node"] = previous_node
 
-    monkeypatch.setattr(agent, "_speak_text", fake_speak_text)
+    monkeypatch.setattr(agent, "_speak_opening", fake_speak_opening)
     monkeypatch.setattr(agent, "_record_node_transition", fake_record_node_transition)
 
     await agent.start_opening()
@@ -900,16 +900,18 @@ async def test_livekit_realtime_opening_cache_failure_records_fallback(monkeypat
         fail_live_opening_audio_path,
     )
     monkeypatch.setattr(worker, "_append_livekit_run_event", persisted)
+    monkeypatch.setattr(
+        worker, "_synthesize_gemini_tts_pcm", lambda **kwargs: b"\x00\x00" * 480
+    )
     monkeypatch.setattr(agent, "_say_text", fake_say_text)
 
     result = await agent._speak_opening("Hello.", allow_interruptions=False)
 
     assert result == "speech"
-    assert captured == {
-        "text": "Hello.",
-        "allow_interruptions": False,
-        "audio": None,
-    }
+    assert captured["text"] == "Hello."
+    assert captured["allow_interruptions"] is False
+    # TTS audio is synthesized before say(), so failures surface here.
+    assert len([frame async for frame in captured["audio"]]) == 1
     persisted.assert_awaited_once()
     assert persisted.await_args.args[0] == 17
     assert persisted.await_args.args[1]["type"] == "opening_audio_cache_failed"
@@ -1351,11 +1353,15 @@ async def test_gemini_38_opening_cache_failure_falls_back_to_tts_not_model(
 
     monkeypatch.setattr(worker, "_live_opening_audio_path", fail_cache)
     monkeypatch.setattr(worker, "_append_livekit_run_event", AsyncMock())
+    monkeypatch.setattr(
+        worker, "_synthesize_gemini_tts_pcm", lambda **kwargs: b"\x00\x00" * 480
+    )
     monkeypatch.setattr(agent, "_say_text", fake_say_text)
     monkeypatch.setattr(agent, "_speak_text", fail_speak_text)
 
     assert await agent._speak_opening("Hello.", allow_interruptions=False) == "speech"
-    assert captured == {"text": "Hello.", "audio": None}
+    assert captured["text"] == "Hello."
+    assert captured["audio"] is not None
 
 
 @pytest.mark.asyncio
@@ -1634,3 +1640,505 @@ async def test_runtime_error_event_persists_annotation(monkeypatch):
 
     assert appended.await_count == 2
     update.assert_awaited_once_with(42, annotations={"livekit_runtime_error": "boom"})
+
+
+# --- Blank-call fixes: wait for SIP answer, bounded opening audio ------------
+
+
+class _FakeRoom:
+    def __init__(self):
+        self.handlers = {}
+
+    def on(self, event, callback):
+        self.handlers.setdefault(event, []).append(callback)
+
+    def off(self, event, callback):
+        self.handlers[event].remove(callback)
+
+    def emit(self, event, *args):
+        for callback in list(self.handlers.get(event, [])):
+            callback(*args)
+
+    def listener_count(self):
+        return sum(len(callbacks) for callbacks in self.handlers.values())
+
+
+def _sip_participant(status="ringing", identity="sip-42"):
+    from livekit import rtc
+
+    attributes = {"sip.callStatus": status} if status else {}
+    return SimpleNamespace(
+        kind=rtc.ParticipantKind.PARTICIPANT_KIND_SIP,
+        identity=identity,
+        attributes=attributes,
+    )
+
+
+@pytest.mark.asyncio
+async def test_wait_for_sip_answer_returns_immediately_when_not_ringing():
+    room = _FakeRoom()
+    web_participant = SimpleNamespace(kind=0, identity="web", attributes={})
+
+    assert await worker._wait_for_sip_answer(room, web_participant) == "not_sip"
+    assert await worker._wait_for_sip_answer(room, _sip_participant("active")) == (
+        "active"
+    )
+    # Older LiveKit SIP versions do not publish a call status at all.
+    assert await worker._wait_for_sip_answer(room, _sip_participant(None)) == "active"
+    assert room.listener_count() == 0
+
+
+@pytest.mark.asyncio
+async def test_wait_for_sip_answer_resolves_when_call_is_answered():
+    import asyncio
+
+    room = _FakeRoom()
+    participant = _sip_participant("ringing")
+    other = _sip_participant("active", identity="someone-else")
+
+    def answer():
+        room.emit("participant_attributes_changed", {}, other)
+        participant.attributes["sip.callStatus"] = "active"
+        room.emit(
+            "participant_attributes_changed",
+            {"sip.callStatus": "active"},
+            participant,
+        )
+
+    asyncio.get_running_loop().call_later(0.01, answer)
+
+    assert await worker._wait_for_sip_answer(room, participant, timeout=1) == "active"
+    assert room.listener_count() == 0
+
+
+@pytest.mark.asyncio
+async def test_wait_for_sip_answer_reports_hangup_and_timeout():
+    import asyncio
+
+    room = _FakeRoom()
+    participant = _sip_participant("dialing")
+    asyncio.get_running_loop().call_later(
+        0.01, room.emit, "participant_disconnected", participant
+    )
+    assert await worker._wait_for_sip_answer(room, participant, timeout=1) == "hangup"
+
+    assert (
+        await worker._wait_for_sip_answer(room, _sip_participant(), timeout=0.01)
+        == "timeout"
+    )
+    assert room.listener_count() == 0
+
+
+def _answer_gate_agent():
+    return SimpleNamespace(
+        _workflow_run_id=42,
+        start_opening=AsyncMock(),
+        record_runtime_event=Mock(),
+        _schedule_shutdown=Mock(),
+    )
+
+
+def _audio_toggle_session():
+    return SimpleNamespace(input=SimpleNamespace(set_audio_enabled=Mock()))
+
+
+@pytest.mark.asyncio
+async def test_opening_waits_for_answer_and_mutes_ringing_audio(monkeypatch):
+    agent = _answer_gate_agent()
+    session = _audio_toggle_session()
+    participant = _sip_participant("ringing")
+
+    async def fake_wait(room, waited_participant, *, timeout):
+        # Ringing audio must already be muted towards the model.
+        session.input.set_audio_enabled.assert_called_once_with(False)
+        agent.start_opening.assert_not_awaited()
+        assert waited_participant is participant
+        return "active"
+
+    monkeypatch.setattr(worker, "_wait_for_sip_answer", fake_wait)
+
+    await worker._start_call_when_answered(
+        room=_FakeRoom(), session=session, agent=agent, participant=participant
+    )
+
+    assert [call.args for call in session.input.set_audio_enabled.call_args_list] == [
+        (False,),
+        (True,),
+    ]
+    agent.start_opening.assert_awaited_once()
+    event = agent.record_runtime_event.call_args.args[0]
+    assert event["type"] == "sip_call_answered"
+    assert event["initial_status"] == "ringing"
+    assert event["level"] == "info"
+
+
+@pytest.mark.asyncio
+async def test_unanswered_call_skips_opening_and_shuts_down(monkeypatch):
+    agent = _answer_gate_agent()
+    session = _audio_toggle_session()
+
+    async def fake_wait(room, participant, *, timeout):
+        return "hangup"
+
+    monkeypatch.setattr(worker, "_wait_for_sip_answer", fake_wait)
+
+    await worker._start_call_when_answered(
+        room=_FakeRoom(),
+        session=session,
+        agent=agent,
+        participant=_sip_participant("ringing"),
+    )
+
+    agent.start_opening.assert_not_awaited()
+    session.input.set_audio_enabled.assert_called_once_with(False)
+    assert agent.record_runtime_event.call_args.args[0]["type"] == "call_not_answered"
+    agent._schedule_shutdown.assert_called_once_with("call not answered")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "participant",
+    [
+        SimpleNamespace(kind=0, identity="web", attributes={}),
+        _sip_participant("active"),
+    ],
+)
+async def test_answered_or_web_calls_start_opening_immediately(
+    monkeypatch, participant
+):
+    agent = _answer_gate_agent()
+    session = _audio_toggle_session()
+
+    async def fail_wait(*args, **kwargs):
+        raise AssertionError("must not wait for an answered call")
+
+    monkeypatch.setattr(worker, "_wait_for_sip_answer", fail_wait)
+
+    await worker._start_call_when_answered(
+        room=_FakeRoom(), session=session, agent=agent, participant=participant
+    )
+
+    agent.start_opening.assert_awaited_once()
+    session.input.set_audio_enabled.assert_not_called()
+    agent.record_runtime_event.assert_not_called()
+
+
+def _gemini_31_agent(**overrides):
+    return _gemini_38_agent(
+        realtime_generate_reply_supported=False,
+        realtime_exact_speech_uses_tts=True,
+        opening_model="gemini-3.1-flash-live-preview",
+        **overrides,
+    )
+
+
+@pytest.mark.asyncio
+async def test_slow_cached_opening_falls_back_to_presynthesized_tts(monkeypatch):
+    import asyncio
+
+    agent = _gemini_31_agent()
+    persisted = AsyncMock()
+    captured = {}
+
+    async def slow_cache(**kwargs):
+        await asyncio.sleep(10)
+
+    def fake_say_text(text, *, allow_interruptions=True, audio=None):
+        captured["audio"] = audio
+        return "speech"
+
+    monkeypatch.setattr(worker, "OPENING_AUDIO_WAIT_SECONDS", 0.01)
+    monkeypatch.setattr(worker, "_live_opening_audio_path", slow_cache)
+    monkeypatch.setattr(worker, "_append_livekit_run_event", persisted)
+    monkeypatch.setattr(
+        worker, "_synthesize_gemini_tts_pcm", lambda **kwargs: b"\x00\x00" * 960
+    )
+    monkeypatch.setattr(agent, "_say_text", fake_say_text)
+
+    assert await agent._speak_opening("Hello.") == "speech"
+    assert len([frame async for frame in captured["audio"]]) == 2
+    event = persisted.await_args.args[1]
+    assert event["type"] == "opening_audio_cache_failed"
+    assert "not ready within" in event["message"]
+
+
+@pytest.mark.asyncio
+async def test_unavailable_opening_audio_is_recorded_not_left_silent(monkeypatch):
+    import time as time_module
+
+    agent = _gemini_31_agent()
+    recorded = []
+
+    async def no_cache(**kwargs):
+        return None
+
+    def slow_tts(**kwargs):
+        time_module.sleep(0.2)
+        return b"\x00\x00"
+
+    def fail_say_text(*args, **kwargs):
+        raise AssertionError("nothing to play")
+
+    monkeypatch.setattr(worker, "OPENING_TTS_TIMEOUT_SECONDS", 0.01)
+    monkeypatch.setattr(worker, "_live_opening_audio_path", no_cache)
+    monkeypatch.setattr(worker, "_synthesize_gemini_tts_pcm", slow_tts)
+    monkeypatch.setattr(agent, "record_runtime_event", recorded.append)
+    monkeypatch.setattr(agent, "_say_text", fail_say_text)
+
+    assert await agent._speak_opening("Hello.") is None
+    assert [event["type"] for event in recorded] == ["opening_audio_unavailable"]
+    assert recorded[0]["level"] == "error"
+    assert "within" in recorded[0]["message"]
+
+
+@pytest.mark.asyncio
+async def test_opening_with_no_audio_is_replayed_once_with_tts(monkeypatch):
+    agent = _gemini_31_agent()
+    recorded = []
+    calls = []
+
+    async def fake_speak_opening(text, *, allow_interruptions=True, prefer_tts=False):
+        calls.append((text, prefer_tts))
+        return _FakeSpeechHandle(chat_items=[text])
+
+    monkeypatch.setattr(agent, "_speak_opening", fake_speak_opening)
+    monkeypatch.setattr(agent, "record_runtime_event", recorded.append)
+
+    await agent._ensure_fixed_opening_heard("Hello.", _FakeSpeechHandle())
+
+    assert calls == [("Hello.", True)]
+    assert [(e["type"], e["level"]) for e in recorded] == [
+        ("opening_playout_failed", "warning")
+    ]
+
+
+@pytest.mark.asyncio
+async def test_opening_replay_failure_is_recorded_as_error(monkeypatch):
+    agent = _gemini_31_agent()
+    recorded = []
+
+    async def fake_speak_opening(text, *, allow_interruptions=True, prefer_tts=False):
+        return None
+
+    monkeypatch.setattr(agent, "_speak_opening", fake_speak_opening)
+    monkeypatch.setattr(agent, "record_runtime_event", recorded.append)
+
+    await agent._ensure_fixed_opening_heard("Hello.", None)
+
+    assert [(e["type"], e["level"]) for e in recorded] == [
+        ("opening_playout_failed", "warning"),
+        ("opening_playout_failed", "error"),
+    ]
+    assert recorded[0]["outcome"] == "not_started"
+
+
+@pytest.mark.asyncio
+async def test_opening_interrupted_before_audio_is_replayed_if_nobody_spoke(
+    monkeypatch,
+):
+    agent = _gemini_31_agent()
+    _patch_session(monkeypatch, _fake_realtime_session())
+    monkeypatch.setattr(worker, "OPENING_RETRY_GRACE_SECONDS", 0.0)
+    recorded = []
+    calls = []
+
+    async def fake_speak_opening(text, *, allow_interruptions=True, prefer_tts=False):
+        calls.append(prefer_tts)
+        return _FakeSpeechHandle(chat_items=[text])
+
+    monkeypatch.setattr(agent, "_speak_opening", fake_speak_opening)
+    monkeypatch.setattr(agent, "record_runtime_event", recorded.append)
+
+    await agent._ensure_fixed_opening_heard(
+        "Hello.", _FakeSpeechHandle(interrupted=True)
+    )
+
+    # The cached audio was fine; only the timing was bad, so reuse it.
+    assert calls == [False]
+    assert recorded[0]["outcome"] == "interrupted_before_audio"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "session_state, agent_speaks_later",
+    [
+        ({}, True),
+        ({"agent_state": "thinking"}, False),
+        ({"user_state": "speaking"}, False),
+    ],
+)
+async def test_interrupted_opening_not_replayed_once_conversation_moves_on(
+    monkeypatch, session_state, agent_speaks_later
+):
+    import asyncio
+
+    agent = _gemini_31_agent()
+    _patch_session(monkeypatch, _fake_realtime_session(**session_state))
+    monkeypatch.setattr(
+        worker, "OPENING_RETRY_GRACE_SECONDS", 2.0 if agent_speaks_later else 0.0
+    )
+    recorded = []
+
+    async def fail_speak_opening(*args, **kwargs):
+        raise AssertionError("must not replay over an active conversation")
+
+    def agent_starts_speaking():
+        agent._agent_speech_starts += 1
+
+    monkeypatch.setattr(agent, "_speak_opening", fail_speak_opening)
+    monkeypatch.setattr(agent, "record_runtime_event", recorded.append)
+    if agent_speaks_later:
+        asyncio.get_running_loop().call_later(0.05, agent_starts_speaking)
+
+    await agent._ensure_fixed_opening_heard(
+        "Hello.", _FakeSpeechHandle(interrupted=True)
+    )
+
+    assert [event["type"] for event in recorded] == ["opening_interrupted"]
+
+
+@pytest.mark.asyncio
+async def test_heard_opening_is_left_alone(monkeypatch):
+    agent = _gemini_31_agent()
+    recorded = []
+    monkeypatch.setattr(agent, "record_runtime_event", recorded.append)
+
+    await agent._ensure_fixed_opening_heard(
+        "Hello.", _FakeSpeechHandle(chat_items=["Hello."])
+    )
+    await agent._ensure_fixed_opening_heard(
+        "Hello.", _FakeSpeechHandle(chat_items=["Hel"], interrupted=True)
+    )
+    # Handles without chat item tracking are treated as spoken.
+    await agent._ensure_fixed_opening_heard("Hello.", "speech")
+
+    assert recorded == []
+
+
+def test_agent_state_handler_counts_agent_speech_starts():
+    agent = _gemini_38_agent()
+    session = _FakeEventSession()
+    worker._register_feedback_handlers(session, agent)
+
+    session.handlers["agent_state_changed"](
+        SimpleNamespace(new_state="thinking", created_at=1.0)
+    )
+    session.handlers["agent_state_changed"](
+        SimpleNamespace(new_state="speaking", created_at=2.0)
+    )
+
+    assert agent._agent_speech_starts == 1
+
+
+def _fake_live_client(sent):
+    class FakeLiveSession:
+        async def send_client_content(self, **kwargs):
+            sent.append(("client_content", kwargs))
+
+        async def send_realtime_input(self, **kwargs):
+            sent.append(("realtime_input", kwargs))
+
+        async def receive(self):
+            yield SimpleNamespace(
+                server_content=SimpleNamespace(
+                    model_turn=SimpleNamespace(
+                        parts=[
+                            SimpleNamespace(
+                                inline_data=SimpleNamespace(data=b"\x01\x00" * 240)
+                            )
+                        ]
+                    ),
+                    turn_complete=True,
+                )
+            )
+
+    class FakeConnect:
+        async def __aenter__(self):
+            return FakeLiveSession()
+
+        async def __aexit__(self, *exc):
+            return False
+
+    live = SimpleNamespace(connect=lambda **kwargs: FakeConnect())
+    return SimpleNamespace(aio=SimpleNamespace(live=live))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "model, expected",
+    [
+        ("gemini-3.1-flash-live-preview", "realtime_input"),
+        ("gemini-2.5-flash-native-audio-preview-12-2025", "client_content"),
+    ],
+)
+async def test_live_opening_generation_uses_supported_input_for_model(
+    monkeypatch, tmp_path, model, expected
+):
+    sent = []
+    monkeypatch.setattr(worker.genai, "Client", lambda api_key: _fake_live_client(sent))
+
+    path = await worker._generate_live_opening_audio(
+        api_key="key",
+        model=model,
+        voice="Kore",
+        language="en-US",
+        text="Hello.",
+        output_path=tmp_path / "opening.wav",
+    )
+
+    assert [kind for kind, _ in sent] == [expected]
+    if expected == "realtime_input":
+        assert sent[0][1] == {"text": '"Hello."'}
+    assert worker._is_playable_opening_wav(path)
+
+
+@pytest.mark.asyncio
+async def test_corrupt_cached_opening_is_regenerated(monkeypatch, tmp_path):
+    monkeypatch.setattr(worker, "OPENING_AUDIO_CACHE_DIR", tmp_path)
+    generated = []
+
+    async def fake_generate(**kwargs):
+        generated.append(kwargs["output_path"])
+        worker._write_pcm_wav(kwargs["output_path"], b"\x01\x00" * 10)
+        return kwargs["output_path"]
+
+    monkeypatch.setattr(worker, "_generate_live_opening_audio", fake_generate)
+    kwargs = {
+        "api_key": "key",
+        "model": "gemini-3.1-flash-live-preview",
+        "voice": "Kore",
+        "language": "en-US",
+        "text": "Hello.",
+    }
+    cache_path = worker._opening_audio_cache_path(
+        text="Hello.",
+        model=kwargs["model"],
+        voice="Kore",
+        language="en-US",
+    )
+    cache_path.write_bytes(b"not a wav")
+
+    assert await worker._live_opening_audio_path(**kwargs) == cache_path
+    assert generated == [cache_path]
+    # A valid cached file is reused without regenerating.
+    assert await worker._live_opening_audio_path(**kwargs) == cache_path
+    assert generated == [cache_path]
+
+
+def test_write_pcm_wav_uses_unique_temp_files(monkeypatch, tmp_path):
+    temp_names = []
+    original_replace = Path.replace
+
+    def recording_replace(self, target):
+        temp_names.append(self.name)
+        return original_replace(self, target)
+
+    monkeypatch.setattr(Path, "replace", recording_replace)
+    path = tmp_path / "opening.wav"
+
+    worker._write_pcm_wav(path, b"\x01\x00")
+    worker._write_pcm_wav(path, b"\x01\x00")
+
+    assert len(set(temp_names)) == 2
+    assert all(name.endswith(".tmp.wav") for name in temp_names)
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["opening.wav"]
