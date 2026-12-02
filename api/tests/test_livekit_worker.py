@@ -2075,7 +2075,13 @@ async def test_live_opening_generation_uses_supported_input_for_model(
     monkeypatch, tmp_path, model, expected
 ):
     sent = []
-    monkeypatch.setattr(worker.genai, "Client", lambda api_key: _fake_live_client(sent))
+    clients = []
+
+    def fake_client(**kwargs):
+        clients.append(kwargs)
+        return _fake_live_client(sent)
+
+    monkeypatch.setattr(worker.genai, "Client", fake_client)
 
     path = await worker._generate_live_opening_audio(
         api_key="key",
@@ -2087,6 +2093,7 @@ async def test_live_opening_generation_uses_supported_input_for_model(
     )
 
     assert [kind for kind, _ in sent] == [expected]
+    assert clients[0]["http_options"].api_version == "v1beta"
     if expected == "realtime_input":
         assert sent[0][1] == {"text": '"Hello."'}
     assert worker._is_playable_opening_wav(path)
@@ -2142,3 +2149,30 @@ def test_write_pcm_wav_uses_unique_temp_files(monkeypatch, tmp_path):
     assert len(set(temp_names)) == 2
     assert all(name.endswith(".tmp.wav") for name in temp_names)
     assert sorted(p.name for p in tmp_path.iterdir()) == ["opening.wav"]
+
+
+def test_gemini_tts_uses_v1beta_api(monkeypatch):
+    clients = []
+
+    class FakeModels:
+        def generate_content(self, **kwargs):
+            part = SimpleNamespace(inline_data=SimpleNamespace(data=b"\x01\x00"))
+            return SimpleNamespace(
+                candidates=[SimpleNamespace(content=SimpleNamespace(parts=[part]))]
+            )
+
+    def fake_client(**kwargs):
+        clients.append(kwargs)
+        return SimpleNamespace(models=FakeModels())
+
+    monkeypatch.setattr(worker.genai, "Client", fake_client)
+    monkeypatch.setattr(worker, "_GEMINI_TTS_CACHE", {})
+
+    audio = worker._synthesize_gemini_tts_pcm(
+        api_key="key", voice="Kore", language="hi", text="Namaste."
+    )
+
+    assert audio == b"\x01\x00"
+    # speech_config only exists on v1beta; v1 rejects it with a 400.
+    assert clients == [{"api_key": "key", "http_options": clients[0]["http_options"]}]
+    assert clients[0]["http_options"].api_version == "v1beta"

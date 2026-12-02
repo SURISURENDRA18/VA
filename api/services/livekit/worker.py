@@ -281,6 +281,20 @@ def _extract_exact_say_text(prompt: str | None) -> str | None:
     return None
 
 
+# Gemini TTS (speech_config) and the Live API only exist on v1beta. google-genai
+# defaults to v1, where TTS fails with 400 "Unknown name speechConfig" and Live
+# connections are rejected with HTTP 404, leaving every opening silent. The
+# LiveKit Google plugin pins v1beta for the realtime session the same way.
+GEMINI_AUDIO_API_VERSION = "v1beta"
+
+
+def _gemini_audio_client(api_key: str) -> genai.Client:
+    return genai.Client(
+        api_key=api_key,
+        http_options=genai_types.HttpOptions(api_version=GEMINI_AUDIO_API_VERSION),
+    )
+
+
 def _gemini_tts_cache_key(
     *, api_key: str, voice: str, language: str, text: str
 ) -> tuple[str, str, str, str]:
@@ -309,7 +323,7 @@ def _synthesize_gemini_tts_pcm(
     if text != DEFAULT_OPENING:
         attempts.append(DEFAULT_OPENING)
 
-    client = genai.Client(api_key=api_key)
+    client = _gemini_audio_client(api_key)
     last_error: Exception | None = None
     for attempt in attempts:
         cache_key = _gemini_tts_cache_key(
@@ -459,7 +473,7 @@ async def _generate_live_opening_audio(
     trailing_silence_ms: int = OPENING_AUDIO_TRAILING_SILENCE_MS,
     max_duration_seconds: float = OPENING_AUDIO_MAX_DURATION_SECONDS,
 ) -> Path:
-    client = genai.Client(api_key=api_key)
+    client = _gemini_audio_client(api_key)
     audio = bytearray()
     config = genai_types.LiveConnectConfig(
         response_modalities=[genai_types.Modality.AUDIO],
