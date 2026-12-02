@@ -8,6 +8,7 @@ import re
 import time
 import uuid
 import wave
+import weakref
 from pathlib import Path
 from typing import Any
 
@@ -105,6 +106,18 @@ DEFAULT_END_CALL_TEXT = os.getenv(
 )
 DEFAULT_REALTIME_VOICE = os.getenv("LIVEKIT_DEFAULT_REALTIME_VOICE", "Kore")
 DEFAULT_REALTIME_LANGUAGE = os.getenv("LIVEKIT_DEFAULT_REALTIME_LANGUAGE", "en-US")
+# A model-generated opening (start node without a fixed greeting) can be
+# dropped silently: the Google realtime plugin abandons generate_reply when
+# Gemini has not started a generation within 5s, and Gemini Live often takes
+# longer than that right after connecting. After such a failure, wait this long
+# for a late generation or for the caller to speak before re-requesting the
+# opening, so a late reply is not doubled by the retry.
+OPENING_RETRY_GRACE_SECONDS = float(
+    os.getenv("LIVEKIT_OPENING_RETRY_GRACE_SECONDS", "3.0")
+)
+OPENING_MAX_ATTEMPTS = max(1, int(os.getenv("LIVEKIT_OPENING_MAX_ATTEMPTS", "2")))
+# Cap per-run session error events so a flapping model cannot flood run logs.
+MAX_SESSION_ERROR_EVENTS = 20
 _GEMINI_TTS_CACHE: dict[tuple[str, str, str, str], bytes] = {}
 _OPENING_AUDIO_INFLIGHT: dict[Path, asyncio.Task[Path]] = {}
 KNOWLEDGE_BASE_GROUNDING_INSTRUCTIONS = """\
@@ -610,29 +623,63 @@ def _safe_error_text(exc: Exception, *, limit: int = 1000) -> str:
     return f"{type(exc).__name__}: {exc}"[:limit]
 
 
+def _speech_produced_nothing(speech: Any) -> bool:
+    """True for a finished, uninterrupted speech handle with no chat items.
+
+    That is what a realtime generate_reply that failed or timed out leaves
+    behind. Objects that do not expose ``chat_items`` are treated as spoken.
+    """
+    if speech is None:
+        return False
+    chat_items = getattr(speech, "chat_items", None)
+    if chat_items is None:
+        return False
+    return not getattr(speech, "interrupted", False) and not chat_items
+
+
+_RUN_LOGS_LOCKS: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock]" = weakref.WeakKeyDictionary()
+
+
+def _run_logs_lock() -> asyncio.Lock:
+    """Serialize read-modify-write updates of ``workflow_run.logs``.
+
+    ``update_workflow_run`` merges ``logs`` only at the top level after reading
+    the row, so two concurrent writers (runtime events, feedback flushes and the
+    finalizer) can drop each other's keys. One lock per event loop keeps every
+    log write in this worker process ordered.
+    """
+    loop = asyncio.get_running_loop()
+    lock = _RUN_LOGS_LOCKS.get(loop)
+    if lock is None:
+        lock = asyncio.Lock()
+        _RUN_LOGS_LOCKS[loop] = lock
+    return lock
+
+
 async def _append_livekit_run_event(
     workflow_run_id: int,
     event: dict[str, Any],
 ) -> None:
     """Persist a compact LiveKit runtime event on the workflow run logs."""
     try:
-        workflow_run = await db_client.get_workflow_run_by_id(workflow_run_id)
-        current_logs = workflow_run.logs if workflow_run else {}
-        current_events = (current_logs or {}).get("livekit_events")
-        if not isinstance(current_events, list):
-            current_events = []
-        await db_client.update_workflow_run(
-            workflow_run_id,
-            logs={
-                "livekit_events": [
-                    *current_events,
-                    {
-                        "timestamp": time.time(),
-                        **event,
-                    },
-                ]
-            },
-        )
+        async with _run_logs_lock():
+            workflow_run = await db_client.get_workflow_run_by_id(workflow_run_id)
+            current_logs = workflow_run.logs if workflow_run else {}
+            current_events = (current_logs or {}).get("livekit_events")
+            if not isinstance(current_events, list):
+                current_events = []
+            await db_client.update_workflow_run(
+                workflow_run_id,
+                logs={
+                    "livekit_events": [
+                        *current_events,
+                        {
+                            "timestamp": time.time(),
+                            **event,
+                        },
+                    ]
+                },
+            )
     except Exception as log_exc:
         logger.debug(f"[LiveKit] failed to persist runtime event: {log_exc}")
 
@@ -699,7 +746,10 @@ def _provider_value(provider: Any) -> str | None:
 
 def _google_thinking_config(model: str) -> dict[str, Any] | None:
     model_name = (model or "").lower()
-    if model_name.startswith("gemini-3.8-live") and "extended-thinking" not in model_name:
+    if (
+        model_name.startswith("gemini-3.8-live")
+        and "extended-thinking" not in model_name
+    ):
         return None
     if "gemini-2.5" in model_name or model_name.startswith("gemini-2.5"):
         return {"thinking_budget": 0}
@@ -752,6 +802,7 @@ class LiveKitWorkflowAgent(Agent):
         realtime_generate_reply_supported: bool = True,
         realtime_tool_choice_supported: bool = True,
         realtime_exact_speech_uses_tts: bool = False,
+        realtime_opening_uses_tts: bool = False,
         tts_api_key: str | None = None,
         opening_model: str | None = None,
         tts_voice: str = DEFAULT_REALTIME_VOICE,  # Gemini voice id, not assistant name.
@@ -772,6 +823,12 @@ class LiveKitWorkflowAgent(Agent):
         self._realtime_generate_reply_supported = realtime_generate_reply_supported
         self._realtime_tool_choice_supported = realtime_tool_choice_supported
         self._realtime_exact_speech_uses_tts = realtime_exact_speech_uses_tts
+        # A fixed opening greeting is played as pre-generated audio instead of
+        # asking the realtime model to speak it: the model request can be
+        # dropped when Gemini is slow to start, leaving the caller in silence.
+        self._realtime_opening_uses_tts = (
+            realtime_opening_uses_tts or realtime_exact_speech_uses_tts
+        )
         self._tts_api_key = tts_api_key
         self._opening_model = opening_model
         self._tts_voice = tts_voice
@@ -790,6 +847,8 @@ class LiveKitWorkflowAgent(Agent):
         self._last_final_transcript_at: float | None = None
         self._recording_state: post_call.LiveKitRecordingState | None = None
         self._recording_stop_lock = asyncio.Lock()
+        self._runtime_event_tasks: set[asyncio.Task] = set()
+        self._session_error_events = 0
         start_node = workflow.nodes[workflow.start_node_id]
         self._start_opening_text = self._opening_text_for_start_node(start_node)
         initial_session_node = self._initial_session_node(start_node)
@@ -860,17 +919,20 @@ class LiveKitWorkflowAgent(Agent):
                     return
                 messages = self._feedback_buffer
                 self._feedback_buffer = []
-                workflow_run = await db_client.get_workflow_run_by_id(
-                    self._workflow_run_id
-                )
-                current_logs = workflow_run.logs if workflow_run else {}
-                current_events = (current_logs or {}).get("realtime_feedback_events")
-                if not isinstance(current_events, list):
-                    current_events = []
-                await db_client.update_workflow_run(
-                    self._workflow_run_id,
-                    logs={"realtime_feedback_events": [*current_events, *messages]},
-                )
+                async with _run_logs_lock():
+                    workflow_run = await db_client.get_workflow_run_by_id(
+                        self._workflow_run_id
+                    )
+                    current_logs = workflow_run.logs if workflow_run else {}
+                    current_events = (current_logs or {}).get(
+                        "realtime_feedback_events"
+                    )
+                    if not isinstance(current_events, list):
+                        current_events = []
+                    await db_client.update_workflow_run(
+                        self._workflow_run_id,
+                        logs={"realtime_feedback_events": [*current_events, *messages]},
+                    )
         except Exception as exc:
             self._feedback_buffer = [*messages, *self._feedback_buffer]
             logger.debug(f"Failed to persist LiveKit feedback event: {exc}")
@@ -901,6 +963,40 @@ class LiveKitWorkflowAgent(Agent):
             asyncio.create_task(self._emit_feedback_now(message))
         except RuntimeError:
             pass
+
+    def record_runtime_event(self, event: dict[str, Any]) -> None:
+        """Persist a ``livekit_events`` entry from a sync event handler.
+
+        Error-level events are also written to
+        ``annotations.livekit_runtime_error`` so the run shows why it failed.
+        """
+
+        async def _persist() -> None:
+            await _append_livekit_run_event(self._workflow_run_id, event)
+            if event.get("level") != "error":
+                return
+            try:
+                await db_client.update_workflow_run(
+                    self._workflow_run_id,
+                    annotations={
+                        "livekit_runtime_error": str(event.get("message", ""))[:1000]
+                    },
+                )
+            except Exception as exc:
+                logger.debug(f"[LiveKit] failed to annotate runtime error: {exc}")
+
+        try:
+            task = asyncio.create_task(_persist())
+        except RuntimeError:
+            return
+        self._runtime_event_tasks.add(task)
+        task.add_done_callback(self._runtime_event_tasks.discard)
+
+    async def flush_runtime_events(self) -> None:
+        if self._runtime_event_tasks:
+            await asyncio.gather(
+                *list(self._runtime_event_tasks), return_exceptions=True
+            )
 
     def _tools_for_node(self, node: Node) -> list[llm.Tool]:
         if node.is_end:
@@ -1043,7 +1139,7 @@ class LiveKitWorkflowAgent(Agent):
         return opening
 
     def prewarm_opening_audio(self) -> None:
-        if not (self._uses_realtime and self._realtime_exact_speech_uses_tts):
+        if not (self._uses_realtime and self._realtime_opening_uses_tts):
             return
         if self._opening_prewarm_task and not self._opening_prewarm_task.done():
             return
@@ -1100,7 +1196,7 @@ class LiveKitWorkflowAgent(Agent):
         return self._say_text(text, allow_interruptions=allow_interruptions)
 
     async def _speak_opening(self, text: str, *, allow_interruptions: bool = True):
-        if self._uses_realtime and self._realtime_exact_speech_uses_tts:
+        if self._uses_realtime and self._realtime_opening_uses_tts:
             try:
                 opening_audio_path = await _live_opening_audio_path(
                     api_key=self._tts_api_key,
@@ -1139,6 +1235,11 @@ class LiveKitWorkflowAgent(Agent):
                     allow_interruptions=allow_interruptions,
                     audio=_wav_audio_frames(opening_audio_path),
                 )
+            # Cache miss/failure: stream Gemini TTS rather than prompting the
+            # realtime model, which is the path that drops slow openings.
+            # (_speak_text already routes to TTS when exact speech uses TTS.)
+            if not self._realtime_exact_speech_uses_tts:
+                return self._say_text(text, allow_interruptions=allow_interruptions)
 
         return await self._speak_text(text, allow_interruptions=allow_interruptions)
 
@@ -1309,13 +1410,7 @@ class LiveKitWorkflowAgent(Agent):
                 allow_interruptions=False,
             )
         else:
-            speech = self.session.generate_reply(
-                instructions=(
-                    "Start the conversation now. Follow the current node instructions, "
-                    "use the available tools when needed, and do not invent facts."
-                ),
-                allow_interruptions=start_node.allow_interrupt,
-            )
+            speech = self._request_generated_opening(start_node)
 
         record_task = asyncio.create_task(
             self._record_node_transition(start_node, previous_node)
@@ -1324,11 +1419,100 @@ class LiveKitWorkflowAgent(Agent):
             await record_task
             if speech:
                 await speech.wait_for_playout()
+            await self._sync_spoken_opening_to_realtime()
             await self._auto_advance_after_opening(start_node)
         else:
             if speech:
                 await speech.wait_for_playout()
             await record_task
+            await self._ensure_generated_opening(start_node, speech)
+
+    def _request_generated_opening(self, start_node: Node):
+        return self.session.generate_reply(
+            instructions=(
+                "Start the conversation now. Follow the current node instructions, "
+                "use the available tools when needed, and do not invent facts."
+            ),
+            allow_interruptions=start_node.allow_interrupt,
+        )
+
+    def _conversation_has_started(self) -> bool:
+        """True once the agent has spoken or the caller has spoken/is speaking."""
+        if self._last_final_transcript_at is not None:
+            return True
+        session = self.session
+        if getattr(session, "agent_state", None) in ("speaking", "thinking"):
+            return True
+        if getattr(session, "user_state", None) == "speaking":
+            return True
+        for item in getattr(getattr(session, "history", None), "items", None) or []:
+            if getattr(item, "role", None) in ("assistant", "user"):
+                return True
+        return False
+
+    async def _ensure_generated_opening(self, start_node: Node, speech) -> None:
+        """Re-request a model-generated opening that never produced speech.
+
+        Gemini Live can take longer than the plugin's 5s generate_reply window
+        to start the first turn; the request is then abandoned and the caller
+        hears silence until they speak. Retry once the late reply has had a
+        grace period, and record every miss on the run.
+        """
+        attempt = 1
+        while _speech_produced_nothing(speech):
+            if self._conversation_has_started():
+                return
+            deadline = time.monotonic() + OPENING_RETRY_GRACE_SECONDS
+            while time.monotonic() < deadline:
+                await asyncio.sleep(0.25)
+                if self._conversation_has_started():
+                    return
+            will_retry = attempt < OPENING_MAX_ATTEMPTS
+            logger.warning(
+                "[LiveKit] realtime opening produced no speech "
+                f"run_id={self._workflow_run_id} attempt={attempt} "
+                f"retrying={will_retry}"
+            )
+            await _append_livekit_run_event(
+                self._workflow_run_id,
+                {
+                    "type": "opening_reply_failed",
+                    "level": "warning" if will_retry else "error",
+                    "message": (
+                        "Realtime model did not start the opening turn; "
+                        + ("retrying." if will_retry else "giving up.")
+                    ),
+                    "attempt": attempt,
+                    "model": self._opening_model,
+                },
+            )
+            if not will_retry:
+                return
+            attempt += 1
+            speech = self._request_generated_opening(start_node)
+            if speech:
+                await speech.wait_for_playout()
+
+    async def _sync_spoken_opening_to_realtime(self) -> None:
+        """Tell a realtime model about an opening it did not generate itself.
+
+        Pre-generated opening audio is only added to the agent's local chat
+        context. Models with a mutable chat context get it pushed as a model
+        turn so they do not greet the caller a second time.
+        """
+        if not (
+            self._uses_realtime
+            and self._realtime_opening_uses_tts
+            and self._realtime_generate_reply_supported
+        ):
+            return
+        try:
+            await self.update_chat_ctx(self.chat_ctx)
+        except Exception as exc:
+            logger.warning(
+                "[LiveKit] failed to sync spoken opening into realtime context "
+                f"run_id={self._workflow_run_id}: {exc}"
+            )
 
     def _render_greeting(self, node: Node) -> str | None:
         if node.greeting_type == "audio" and node.greeting_recording_id:
@@ -1530,6 +1714,40 @@ async def _calculate_livekit_workflow_run_cost(workflow_run_id: int) -> None:
     await calculate_workflow_run_cost(workflow_run_id)
 
 
+def _session_error_event(ev: Any) -> dict[str, Any]:
+    """Compact ``livekit_events`` entry for an AgentSession error.
+
+    Accepts an ``ErrorEvent`` (``.error`` + ``.source``) or the bare
+    LLM/STT/TTS/RealtimeModel error carried by a ``CloseEvent``.
+    """
+    error = getattr(ev, "error", None) if hasattr(ev, "source") else ev
+    source = getattr(ev, "source", None) if hasattr(ev, "source") else None
+    inner = getattr(error, "error", None)
+    if isinstance(inner, BaseException):
+        message = _safe_error_text(inner)
+    elif isinstance(error, BaseException):
+        message = _safe_error_text(error)
+    else:
+        message = str(error)[:1000]
+    recoverable = getattr(error, "recoverable", None)
+    event: dict[str, Any] = {
+        "type": "session_error",
+        "level": "warning" if recoverable else "error",
+        "message": message,
+        "recoverable": recoverable,
+        "error_type": type(error).__name__,
+    }
+    label = getattr(error, "label", None)
+    if label:
+        event["source"] = label
+    elif source is not None:
+        event["source"] = type(source).__name__
+    model = getattr(source, "model", None)
+    if isinstance(model, str) and model:
+        event["model"] = model
+    return event
+
+
 def _register_feedback_handlers(
     session: AgentSession, agent: LiveKitWorkflowAgent
 ) -> None:
@@ -1603,6 +1821,44 @@ def _register_feedback_handlers(
             }
         )
 
+    @session.on("error")
+    def _on_session_error(ev: Any) -> None:
+        event = _session_error_event(ev)
+        log = logger.error if event["level"] == "error" else logger.warning
+        log(
+            "[LiveKit] session error "
+            f"run_id={agent._workflow_run_id} source={event.get('source')!r} "
+            f"recoverable={event.get('recoverable')} message={event['message']!r}"
+        )
+        if agent._session_error_events >= MAX_SESSION_ERROR_EVENTS:
+            return
+        agent._session_error_events += 1
+        agent.record_runtime_event(event)
+
+    @session.on("close")
+    def _on_session_close(ev: Any) -> None:
+        reason = getattr(getattr(ev, "reason", None), "value", None) or str(
+            getattr(ev, "reason", "unknown")
+        )
+        error = getattr(ev, "error", None)
+        logger.info(
+            "[LiveKit] session closed "
+            f"run_id={agent._workflow_run_id} reason={reason!r} "
+            f"error={'yes' if error is not None else 'no'}"
+        )
+        if error is None and reason != "error":
+            return
+        event = _session_error_event(error) if error is not None else {}
+        agent.record_runtime_event(
+            {
+                **event,
+                "type": "session_closed_with_error",
+                "level": "error",
+                "reason": reason,
+                "message": event.get("message") or f"Session closed: {reason}",
+            }
+        )
+
     @session.on("function_tools_executed")
     def _on_function_tools_executed(ev: agents.FunctionToolsExecutedEvent) -> None:
         for call, output in zip(ev.function_calls, ev.function_call_outputs):
@@ -1656,16 +1912,24 @@ async def _finalize_livekit_workflow_run(
                 f"[LiveKit] failed to load existing cost info before finalize: {exc}"
             )
 
-        await db_client.update_workflow_run(
-            workflow_run_id,
-            is_completed=True,
-            state=WorkflowRunState.COMPLETED.value,
-            recording_url=recording_url,
-            usage_info=_livekit_usage_info(getattr(session, "usage", None), elapsed),
-            cost_info={**existing_cost_info, "call_duration_seconds": elapsed},
-            logs={"livekit_history": livekit_history},
-            gathered_context=gathered_context,
-        )
+        try:
+            await agent.flush_runtime_events()
+        except Exception as exc:
+            logger.warning(f"[LiveKit] failed to flush runtime events: {exc}")
+
+        async with _run_logs_lock():
+            await db_client.update_workflow_run(
+                workflow_run_id,
+                is_completed=True,
+                state=WorkflowRunState.COMPLETED.value,
+                recording_url=recording_url,
+                usage_info=_livekit_usage_info(
+                    getattr(session, "usage", None), elapsed
+                ),
+                cost_info={**existing_cost_info, "call_duration_seconds": elapsed},
+                logs={"livekit_history": livekit_history},
+                gathered_context=gathered_context,
+            )
         try:
             await _calculate_livekit_workflow_run_cost(workflow_run_id)
         except Exception as exc:
@@ -2092,6 +2356,11 @@ async def entrypoint(ctx: JobContext) -> None:
             realtime_exact_speech_uses_tts=(
                 uses_realtime
                 and not realtime_generate_reply_supported
+                and realtime_provider == ServiceProviders.GOOGLE_REALTIME.value
+                and bool(realtime_tts_api_key)
+            ),
+            realtime_opening_uses_tts=(
+                uses_realtime
                 and realtime_provider == ServiceProviders.GOOGLE_REALTIME.value
                 and bool(realtime_tts_api_key)
             ),

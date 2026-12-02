@@ -98,6 +98,34 @@ function StartupErrorBanner({ error }: { error: string }) {
     );
 }
 
+function getRuntimeError(annotations: Record<string, unknown> | null): string | null {
+    const value = annotations?.livekit_runtime_error;
+    return typeof value === 'string' && value.trim() ? value : null;
+}
+
+function RuntimeErrorBanner({ error }: { error: string }) {
+    return (
+        <Card className="border-amber-300 bg-amber-50 dark:border-amber-900 dark:bg-amber-950/30">
+            <CardHeader className="flex flex-row items-center gap-2 pb-2">
+                <AlertTriangle className="h-5 w-5 text-amber-600 dark:text-amber-400" />
+                <CardTitle className="text-lg text-amber-900 dark:text-amber-100">
+                    Voice session error during the call
+                </CardTitle>
+            </CardHeader>
+            <CardContent>
+                <p className="text-sm text-amber-900 dark:text-amber-100">
+                    The call started, but the voice model reported an error. Silence or
+                    broken audio on this call is likely caused by it. See{' '}
+                    <code>livekit_events</code> in the run logs for every event.
+                </p>
+                <pre className="mt-3 max-h-48 overflow-auto rounded-md bg-amber-100 p-3 text-xs text-amber-950 dark:bg-amber-950/50 dark:text-amber-100">
+                    {error}
+                </pre>
+            </CardContent>
+        </Card>
+    );
+}
+
 function RuntimeModeBadge({ mode }: { mode: string }) {
     const isRealtime = mode === 'realtime';
     return (
@@ -397,6 +425,13 @@ export default function WorkflowRunPage() {
                                 error={getStartupError(workflowRun?.annotations ?? null)!}
                             />
                         )}
+
+                        {!getStartupError(workflowRun?.annotations ?? null) &&
+                            getRuntimeError(workflowRun?.annotations ?? null) && (
+                                <RuntimeErrorBanner
+                                    error={getRuntimeError(workflowRun?.annotations ?? null)!}
+                                />
+                            )}
 
                         <RunMetricsSection
                             costInfo={workflowRun?.cost_info ?? null}

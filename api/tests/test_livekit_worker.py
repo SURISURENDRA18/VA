@@ -673,8 +673,7 @@ def test_livekit_recording_url_resolves_to_default_object_key(monkeypatch):
         "https://recordings.example.test",
     )
     key = (
-        "VAK-VOICE-INBOUND/"
-        "60-vak-wf-1-__15555550123_fJ5iwepdr987-20260531T075345Z.mp3"
+        "VAK-VOICE-INBOUND/60-vak-wf-1-__15555550123_fJ5iwepdr987-20260531T075345Z.mp3"
     )
     url = f"https://recordings.example.test/{key}"
 
@@ -1272,3 +1271,366 @@ def test_final_sip_context_reads_latest_attributes():
         "sip.callStatus": "hangup",
     }
     assert worker._final_sip_context(None) == {}
+
+
+# --- Blank-call fixes: reliable opening + session error visibility -----------
+
+
+def _gemini_38_agent(graph=None, **overrides):
+    kwargs = dict(
+        ctx=_job_context(),
+        workflow=graph or _workflow_without_greeting(),
+        workflow_run_id=42,
+        organization_id=9,
+        call_context_vars={},
+        uses_realtime=True,
+        realtime_generate_reply_supported=True,
+        realtime_tool_choice_supported=False,
+        realtime_exact_speech_uses_tts=False,
+        realtime_opening_uses_tts=True,
+        tts_api_key="google-api-key",
+        opening_model="gemini-3.8-live",
+        tts_voice="Kore",
+        tts_language="en",
+    )
+    kwargs.update(overrides)
+    return worker.LiveKitWorkflowAgent(**kwargs)
+
+
+@pytest.mark.asyncio
+async def test_gemini_38_fixed_opening_uses_cached_audio_not_model(monkeypatch):
+    agent = _gemini_38_agent()
+    captured = {}
+
+    async def fake_live_opening_audio_path(**kwargs):
+        captured["cache_model"] = kwargs["model"]
+        return Path("opening.wav")
+
+    def fake_say_text(text, *, allow_interruptions=True, audio=None):
+        captured["text"] = text
+        captured["audio"] = audio
+        return "speech"
+
+    async def fail_speak_text(text, *, allow_interruptions=True):
+        raise AssertionError("fixed openings must not prompt the realtime model")
+
+    monkeypatch.setattr(
+        worker, "_live_opening_audio_path", fake_live_opening_audio_path
+    )
+    monkeypatch.setattr(worker, "_wav_audio_frames", lambda path: "audio-frames")
+    monkeypatch.setattr(agent, "_say_text", fake_say_text)
+    monkeypatch.setattr(agent, "_speak_text", fail_speak_text)
+
+    result = await agent._speak_opening("Namaste ji.", allow_interruptions=False)
+
+    assert result == "speech"
+    assert captured == {
+        "cache_model": "gemini-3.8-live",
+        "text": "Namaste ji.",
+        "audio": "audio-frames",
+    }
+
+
+@pytest.mark.asyncio
+async def test_gemini_38_opening_cache_failure_falls_back_to_tts_not_model(
+    monkeypatch,
+):
+    agent = _gemini_38_agent()
+    captured = {}
+
+    async def fail_cache(**kwargs):
+        raise RuntimeError("cache failed")
+
+    def fake_say_text(text, *, allow_interruptions=True, audio=None):
+        captured["text"] = text
+        captured["audio"] = audio
+        return "speech"
+
+    async def fail_speak_text(text, *, allow_interruptions=True):
+        raise AssertionError("fallback must use TTS, not generate_reply")
+
+    monkeypatch.setattr(worker, "_live_opening_audio_path", fail_cache)
+    monkeypatch.setattr(worker, "_append_livekit_run_event", AsyncMock())
+    monkeypatch.setattr(agent, "_say_text", fake_say_text)
+    monkeypatch.setattr(agent, "_speak_text", fail_speak_text)
+
+    assert await agent._speak_opening("Hello.", allow_interruptions=False) == "speech"
+    assert captured == {"text": "Hello.", "audio": None}
+
+
+@pytest.mark.asyncio
+async def test_gemini_38_spoken_opening_is_synced_into_realtime_context(monkeypatch):
+    agent = _gemini_38_agent(graph=_workflow_with_start_auto_advance())
+    events = []
+
+    class FakeSpeech:
+        async def wait_for_playout(self):
+            events.append("playout")
+
+    async def fake_speak_opening(text, *, allow_interruptions=True):
+        return FakeSpeech()
+
+    async def fake_update_chat_ctx(chat_ctx):
+        events.append("sync_chat_ctx")
+
+    async def fake_record_node_transition(node, previous_node):
+        events.append(f"record:{node.id}")
+
+    async def noop(*args, **kwargs):
+        return None
+
+    monkeypatch.setattr(agent, "_speak_opening", fake_speak_opening)
+    monkeypatch.setattr(agent, "update_chat_ctx", fake_update_chat_ctx)
+    monkeypatch.setattr(agent, "_record_node_transition", fake_record_node_transition)
+    monkeypatch.setattr(agent, "update_instructions", noop)
+    monkeypatch.setattr(agent, "update_tools", noop)
+
+    await agent.start_opening()
+
+    assert events == ["record:start", "playout", "sync_chat_ctx", "record:main"]
+
+
+@pytest.mark.asyncio
+async def test_immutable_realtime_opening_does_not_sync_chat_ctx(monkeypatch):
+    agent = _gemini_38_agent(
+        graph=_workflow_with_start_auto_advance(),
+        realtime_generate_reply_supported=False,
+        realtime_exact_speech_uses_tts=True,
+        opening_model="gemini-3.1-flash-live-preview",
+    )
+
+    async def fail_update_chat_ctx(chat_ctx):
+        raise AssertionError("Gemini 3.1 has an immutable realtime chat context")
+
+    monkeypatch.setattr(agent, "update_chat_ctx", fail_update_chat_ctx)
+
+    await agent._sync_spoken_opening_to_realtime()
+
+
+class _FakeSpeechHandle:
+    def __init__(self, chat_items=None, interrupted=False):
+        self.chat_items = chat_items if chat_items is not None else []
+        self.interrupted = interrupted
+
+    async def wait_for_playout(self):
+        return None
+
+
+def _fake_realtime_session(**state):
+    session = SimpleNamespace(
+        agent_state="listening",
+        user_state="listening",
+        history=SimpleNamespace(items=[]),
+        generate_calls=[],
+    )
+    for key, value in state.items():
+        setattr(session, key, value)
+    return session
+
+
+def _patch_session(monkeypatch, session):
+    monkeypatch.setattr(
+        worker.LiveKitWorkflowAgent,
+        "session",
+        property(lambda self: session),
+    )
+
+
+@pytest.mark.asyncio
+async def test_dropped_generated_opening_is_retried_once(monkeypatch):
+    agent = _gemini_38_agent()
+    session = _fake_realtime_session()
+    _patch_session(monkeypatch, session)
+    persisted = AsyncMock()
+    monkeypatch.setattr(worker, "_append_livekit_run_event", persisted)
+    monkeypatch.setattr(worker, "OPENING_RETRY_GRACE_SECONDS", 0.0)
+    retried = _FakeSpeechHandle(chat_items=["greeting"])
+    monkeypatch.setattr(agent, "_request_generated_opening", lambda node: retried)
+
+    start_node = agent._workflow.nodes[agent._workflow.start_node_id]
+    await agent._ensure_generated_opening(start_node, _FakeSpeechHandle())
+
+    persisted.assert_awaited_once()
+    event = persisted.await_args.args[1]
+    assert persisted.await_args.args[0] == 42
+    assert event["type"] == "opening_reply_failed"
+    assert event["attempt"] == 1
+    assert event["level"] == "warning"
+
+
+@pytest.mark.asyncio
+async def test_dropped_generated_opening_gives_up_after_max_attempts(monkeypatch):
+    agent = _gemini_38_agent()
+    _patch_session(monkeypatch, _fake_realtime_session())
+    persisted = AsyncMock()
+    monkeypatch.setattr(worker, "_append_livekit_run_event", persisted)
+    monkeypatch.setattr(worker, "OPENING_RETRY_GRACE_SECONDS", 0.0)
+    monkeypatch.setattr(worker, "OPENING_MAX_ATTEMPTS", 2)
+    requests = []
+
+    def fake_request(node):
+        requests.append(node.id)
+        return _FakeSpeechHandle()
+
+    monkeypatch.setattr(agent, "_request_generated_opening", fake_request)
+
+    start_node = agent._workflow.nodes[agent._workflow.start_node_id]
+    await agent._ensure_generated_opening(start_node, _FakeSpeechHandle())
+
+    assert requests == ["start"]
+    assert [call.args[1]["level"] for call in persisted.await_args_list] == [
+        "warning",
+        "error",
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "state",
+    [
+        {"agent_state": "speaking"},
+        {"user_state": "speaking"},
+        {"history": SimpleNamespace(items=[SimpleNamespace(role="assistant")])},
+    ],
+)
+async def test_generated_opening_not_retried_once_conversation_started(
+    monkeypatch, state
+):
+    agent = _gemini_38_agent()
+    _patch_session(monkeypatch, _fake_realtime_session(**state))
+    persisted = AsyncMock()
+    monkeypatch.setattr(worker, "_append_livekit_run_event", persisted)
+
+    def fail_request(node):
+        raise AssertionError("must not re-request an opening that already started")
+
+    monkeypatch.setattr(agent, "_request_generated_opening", fail_request)
+
+    start_node = agent._workflow.nodes[agent._workflow.start_node_id]
+    await agent._ensure_generated_opening(start_node, _FakeSpeechHandle())
+
+    persisted.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_successful_or_interrupted_opening_is_not_retried(monkeypatch):
+    agent = _gemini_38_agent()
+    _patch_session(monkeypatch, _fake_realtime_session())
+    monkeypatch.setattr(worker, "OPENING_RETRY_GRACE_SECONDS", 0.0)
+
+    def fail_request(node):
+        raise AssertionError("must not retry")
+
+    monkeypatch.setattr(agent, "_request_generated_opening", fail_request)
+    start_node = agent._workflow.nodes[agent._workflow.start_node_id]
+
+    await agent._ensure_generated_opening(start_node, _FakeSpeechHandle(["hi"]))
+    await agent._ensure_generated_opening(
+        start_node, _FakeSpeechHandle(interrupted=True)
+    )
+    await agent._ensure_generated_opening(start_node, None)
+
+
+def test_session_error_event_from_realtime_model_error():
+    from livekit.agents import llm as lk_llm
+
+    error = lk_llm.RealtimeModelError(
+        timestamp=0.0,
+        label="livekit.plugins.google.realtime.RealtimeModel",
+        error=RuntimeError("generate_reply timed out"),
+        recoverable=False,
+    )
+    ev = SimpleNamespace(error=error, source=SimpleNamespace(model="gemini-3.8-live"))
+
+    event = worker._session_error_event(ev)
+
+    assert event["type"] == "session_error"
+    assert event["level"] == "error"
+    assert event["recoverable"] is False
+    assert event["message"] == "RuntimeError: generate_reply timed out"
+    assert event["source"] == "livekit.plugins.google.realtime.RealtimeModel"
+    assert event["model"] == "gemini-3.8-live"
+
+
+class _FakeEventSession:
+    def __init__(self):
+        self.handlers = {}
+
+    def on(self, name):
+        def register(fn):
+            self.handlers[name] = fn
+            return fn
+
+        return register
+
+
+def test_session_error_and_close_handlers_record_runtime_events(monkeypatch):
+    agent = _gemini_38_agent()
+    session = _FakeEventSession()
+    recorded = []
+    monkeypatch.setattr(agent, "record_runtime_event", recorded.append)
+
+    worker._register_feedback_handlers(session, agent)
+
+    error = SimpleNamespace(
+        error=RuntimeError("socket closed 1011"), recoverable=True, label="gemini"
+    )
+    session.handlers["error"](SimpleNamespace(error=error, source=None))
+    session.handlers["close"](
+        SimpleNamespace(
+            reason=SimpleNamespace(value="participant_disconnected"), error=None
+        )
+    )
+    session.handlers["close"](
+        SimpleNamespace(
+            reason=SimpleNamespace(value="error"),
+            error=SimpleNamespace(
+                error=RuntimeError("Failed to connect to Gemini Live"),
+                recoverable=False,
+                label="gemini",
+            ),
+        )
+    )
+
+    assert [event["type"] for event in recorded] == [
+        "session_error",
+        "session_closed_with_error",
+    ]
+    assert recorded[0]["level"] == "warning"
+    assert recorded[1]["level"] == "error"
+    assert recorded[1]["reason"] == "error"
+    assert "Failed to connect to Gemini Live" in recorded[1]["message"]
+
+
+def test_session_error_events_are_capped(monkeypatch):
+    agent = _gemini_38_agent()
+    session = _FakeEventSession()
+    recorded = []
+    monkeypatch.setattr(agent, "record_runtime_event", recorded.append)
+    worker._register_feedback_handlers(session, agent)
+
+    error = SimpleNamespace(error=RuntimeError("x"), recoverable=True, label="gemini")
+    for _ in range(worker.MAX_SESSION_ERROR_EVENTS + 5):
+        session.handlers["error"](SimpleNamespace(error=error, source=None))
+
+    assert len(recorded) == worker.MAX_SESSION_ERROR_EVENTS
+
+
+@pytest.mark.asyncio
+async def test_runtime_error_event_persists_annotation(monkeypatch):
+    agent = _gemini_38_agent()
+    appended = AsyncMock()
+    update = AsyncMock()
+    monkeypatch.setattr(worker, "_append_livekit_run_event", appended)
+    monkeypatch.setattr(worker.db_client, "update_workflow_run", update)
+
+    agent.record_runtime_event(
+        {"type": "session_error", "level": "error", "message": "boom"}
+    )
+    agent.record_runtime_event(
+        {"type": "session_error", "level": "warning", "message": "meh"}
+    )
+    await agent.flush_runtime_events()
+
+    assert appended.await_count == 2
+    update.assert_awaited_once_with(42, annotations={"livekit_runtime_error": "boom"})
